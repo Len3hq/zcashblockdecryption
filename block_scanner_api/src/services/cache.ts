@@ -13,6 +13,47 @@ export interface CacheService {
     close(): Promise<void>;
 }
 
+// In-memory cache implementation (fallback when no database is configured)
+class InMemoryCache implements CacheService {
+    private blockHashes: Map<number, string> = new Map();
+    private blocks: Map<string, BlockData> = new Map();
+    private rawTxs: Map<string, string> = new Map();
+
+    async initialize(): Promise<void> {
+        logger.info('In-memory cache initialized (no persistence)');
+    }
+
+    async getBlockHash(height: number): Promise<string | null> {
+        return this.blockHashes.get(height) || null;
+    }
+
+    async setBlockHash(height: number, hash: string): Promise<void> {
+        this.blockHashes.set(height, hash);
+    }
+
+    async getBlock(hash: string): Promise<BlockData | null> {
+        return this.blocks.get(hash) || null;
+    }
+
+    async setBlock(hash: string, data: BlockData): Promise<void> {
+        this.blocks.set(hash, data);
+    }
+
+    async getRawTx(txid: string): Promise<string | null> {
+        return this.rawTxs.get(txid) || null;
+    }
+
+    async setRawTx(txid: string, hex: string): Promise<void> {
+        this.rawTxs.set(txid, hex);
+    }
+
+    async close(): Promise<void> {
+        this.blockHashes.clear();
+        this.blocks.clear();
+        this.rawTxs.clear();
+    }
+}
+
 // PostgreSQL implementation
 class PostgresCache implements CacheService {
     private pool: PgPool | null = null;
@@ -94,25 +135,45 @@ class PostgresCache implements CacheService {
 
 // Factory function to create cache service
 export function createCacheService(): CacheService {
+    // Check for DATABASE_URL first (Railway/Heroku style)
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl) {
+        logger.info('Using DATABASE_URL for PostgreSQL connection');
+        const config: any = {
+            connectionString: databaseUrl,
+            ssl: {
+                rejectUnauthorized: false
+            }
+        };
+        return new PostgresCache(config);
+    }
+
+    // Check for individual DB_* environment variables
+    const host = process.env.DB_HOST;
+    const database = process.env.DB_NAME;
+    const user = process.env.DB_USER;
+    const password = process.env.DB_PASSWORD;
+
+    // If no database is configured, use in-memory cache
+    if (!host || !database || !user || !password) {
+        logger.warn('No database configuration found. Using in-memory cache (data will not persist across restarts).');
+        return new InMemoryCache();
+    }
+
     const config: any = {
-        host: process.env.DB_HOST,
+        host,
         port: parseInt(process.env.DB_PORT || '5432'),
-        database: process.env.DB_NAME,
-        user: process.env.DB_USER,
-        password: process.env.DB_PASSWORD
+        database,
+        user,
+        password
     };
 
     // Add SSL configuration if sslmode is specified
     const sslMode = process.env.DB_SSLMODE;
     if (sslMode === 'require') {
         config.ssl = {
-            rejectUnauthorized: false // For Aiven and most managed PostgreSQL services
+            rejectUnauthorized: false
         };
-    }
-
-    // Validate required environment variables
-    if (!config.host || !config.database || !config.user || !config.password) {
-        throw new Error('Missing required database configuration. Ensure DB_HOST, DB_NAME, DB_USER, and DB_PASSWORD are set.');
     }
 
     logger.info(`Connecting to PostgreSQL at ${config.host}:${config.port}/${config.database}`);
