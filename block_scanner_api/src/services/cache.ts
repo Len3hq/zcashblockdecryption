@@ -134,6 +134,7 @@ class PostgresCache implements CacheService {
 }
 
 // Factory function to create cache service
+// Returns a CacheService that attempts PostgreSQL and falls back to InMemoryCache on failure
 export function createCacheService(): CacheService {
     // Check for DATABASE_URL first (Railway/Heroku style)
     const databaseUrl = process.env.DATABASE_URL;
@@ -143,9 +144,10 @@ export function createCacheService(): CacheService {
             connectionString: databaseUrl,
             ssl: {
                 rejectUnauthorized: false
-            }
+            },
+            connectionTimeoutMillis: 10000,
         };
-        return new PostgresCache(config);
+        return new PostgresCacheWithFallback(config);
     }
 
     // Check for individual DB_* environment variables
@@ -165,7 +167,8 @@ export function createCacheService(): CacheService {
         port: parseInt(process.env.DB_PORT || '5432'),
         database,
         user,
-        password
+        password,
+        connectionTimeoutMillis: 10000,
     };
 
     // Add SSL configuration if sslmode is specified
@@ -177,5 +180,59 @@ export function createCacheService(): CacheService {
     }
 
     logger.info(`Connecting to PostgreSQL at ${config.host}:${config.port}/${config.database}`);
-    return new PostgresCache(config);
+    return new PostgresCacheWithFallback(config);
+}
+
+// Wrapper that tries PostgreSQL and falls back to InMemoryCache on connection failure
+class PostgresCacheWithFallback implements CacheService {
+    private delegate: CacheService | null = null;
+    private pgConfig: any;
+
+    constructor(config: any) {
+        this.pgConfig = config;
+    }
+
+    async initialize(): Promise<void> {
+        try {
+            const pgCache = new PostgresCache(this.pgConfig);
+            await pgCache.initialize();
+            this.delegate = pgCache;
+        } catch (error: any) {
+            logger.error(`PostgreSQL connection failed: ${error.message}`);
+            logger.warn('Falling back to in-memory cache. Data will not persist across restarts.');
+            const fallback = new InMemoryCache();
+            await fallback.initialize();
+            this.delegate = fallback;
+        }
+    }
+
+    async getBlockHash(height: number): Promise<string | null> {
+        return this.delegate!.getBlockHash(height);
+    }
+
+    async setBlockHash(height: number, hash: string): Promise<void> {
+        return this.delegate!.setBlockHash(height, hash);
+    }
+
+    async getBlock(hash: string): Promise<BlockData | null> {
+        return this.delegate!.getBlock(hash);
+    }
+
+    async setBlock(hash: string, data: BlockData): Promise<void> {
+        return this.delegate!.setBlock(hash, data);
+    }
+
+    async getRawTx(txid: string): Promise<string | null> {
+        return this.delegate!.getRawTx(txid);
+    }
+
+    async setRawTx(txid: string, hex: string): Promise<void> {
+        return this.delegate!.setRawTx(txid, hex);
+    }
+
+    async close(): Promise<void> {
+        if (this.delegate) {
+            await this.delegate.close();
+        }
+    }
 }
